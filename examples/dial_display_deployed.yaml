@@ -81,8 +81,10 @@ esphome:
           id(display_enabled) = true;
           id(round_display).set_brightness(id(display_brightness));
           id(last_user_interaction_ms) = millis();
+      - script.execute: sync_display_mode_sensor
+      - script.execute: sync_active_page
       - lvgl.resume:
-      - script.execute: update_apple_tv_transport_icon
+      - script.execute: update_receiver_transport_icon
       - number.set:
           id: display_brightness_slider
           value: !lambda "return id(display_brightness);"
@@ -92,6 +94,8 @@ esphome:
       - delay: 5s
       - script.execute: sync_selected_source_to_display
       - script.execute: update_clock_pages
+      - script.execute: update_tv_ui
+      - script.execute: update_tv_play_pause_icon
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -147,11 +151,11 @@ psram:
   speed: 80MHz
 
 globals:
-  - id: last_receiver_volume_send_ms
+  - id: last_media_volume_send_ms
     type: uint32_t
     restore_value: no
     initial_value: '0'
-  - id: receiver_volume_has_been_sent
+  - id: media_volume_has_been_sent
     type: bool
     restore_value: no
     initial_value: 'false'
@@ -302,11 +306,6 @@ globals:
     restore_value: no
     initial_value: "false"
 
-  - id: tv_touch_sector
-    type: int
-    restore_value: no
-    initial_value: "0"
-
   - id: last_local_volume_change_ms
     type: uint32_t
     restore_value: no
@@ -397,17 +396,226 @@ globals:
     restore_value: no
     initial_value: "0"
 
-  - id: apple_tv_assumed_state_active
+  - id: receiver_assumed_state_active
     type: bool
     restore_value: no
     initial_value: "false"
 
-  - id: apple_tv_assumed_playing
+  - id: receiver_assumed_playing
     type: bool
     restore_value: no
     initial_value: "false"
 
 script:
+  - id: sync_display_mode_sensor
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: |-
+              const char *mode = !id(display_enabled)
+                                  ? "sleep"
+                                  : (id(display_dimmed) ? "dimmed" : "active");
+              return id(display_mode_sensor).state != mode;
+          then:
+            - if:
+                condition:
+                  lambda: "return !id(display_enabled);"
+                then:
+                  - logger.log:
+                      format: "Display mode changed to sleep"
+                      level: DEBUG
+            - if:
+                condition:
+                  lambda: "return id(display_dimmed);"
+                then:
+                  - logger.log:
+                      format: "Display mode changed to dimmed"
+                      level: DEBUG
+            - if:
+                condition:
+                  lambda: "return id(display_enabled) && !id(display_dimmed);"
+                then:
+                  - logger.log:
+                      format: "Display mode changed to active"
+                      level: DEBUG
+            - text_sensor.template.publish:
+                id: display_mode_sensor
+                state: !lambda |-
+                  if (!id(display_enabled)) return "sleep";
+                  if (id(display_dimmed)) return "dimmed";
+                  return "active";
+
+  - id: sync_active_page
+    mode: restart
+    then:
+      - if:
+          condition:
+            and:
+              - lvgl.page.is_showing: volume_page
+              - lambda: 'return id(active_page_sensor).state != "Audio";'
+          then:
+            - text_sensor.template.publish:
+                id: active_page_sensor
+                state: "Audio"
+            - lambda: 'id(active_page_select).publish_state("Audio");'
+            - lambda: |-
+                int volume = 50;
+                if (!isnan(id(receiver_volume_level).state)) {
+                  volume = (int) lroundf(id(receiver_volume_level).state * 100.0f);
+                }
+                if (volume < 0) volume = 0;
+                if (volume > id(max_volume_percent)) volume = id(max_volume_percent);
+                id(current_volume_percent) = volume;
+                id(last_sent_volume_percent) = volume;
+                id(last_volume_encoder_value) = volume;
+                id(volume_encoder_has_previous_tick) = false;
+                id(syncing_local) = true;
+            - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
+                id: knob_encoder
+                acceleration_mode: LOW
+            - sensor.viewesmart_rotary_encoder.set_value:
+                id: knob_encoder
+                value: !lambda "return id(current_volume_percent);"
+            - script.execute: update_volume_ui
+      - if:
+          condition:
+            and:
+              - lvgl.page.is_showing: brightness_page
+              - lambda: 'return id(active_page_sensor).state != "Lights";'
+          then:
+            - text_sensor.template.publish:
+                id: active_page_sensor
+                state: "Lights"
+            - lambda: 'id(active_page_select).publish_state("Lights");'
+      - if:
+          condition:
+            and:
+              - lvgl.page.is_showing: input_page
+              - lambda: 'return id(active_page_sensor).state != "Source";'
+          then:
+            - text_sensor.template.publish:
+                id: active_page_sensor
+                state: "Source"
+            - lambda: 'id(active_page_select).publish_state("Source");'
+      - if:
+          condition:
+            and:
+              - lvgl.page.is_showing: tv_page
+              - lambda: 'return id(active_page_sensor).state != "TV";'
+          then:
+            - text_sensor.template.publish:
+                id: active_page_sensor
+                state: "TV"
+            - lambda: 'id(active_page_select).publish_state("TV");'
+            - script.execute: load_receiver_volume_into_tv_display
+      - if:
+          condition:
+            and:
+              - lvgl.page.is_showing: analog_clock_page
+              - lambda: 'return id(active_page_sensor).state != "Analog Clock";'
+          then:
+            - text_sensor.template.publish:
+                id: active_page_sensor
+                state: "Analog Clock"
+            - lambda: 'id(active_page_select).publish_state("Analog Clock");'
+      - if:
+          condition:
+            and:
+              - lvgl.page.is_showing: digital_clock_page
+              - lambda: 'return id(active_page_sensor).state != "Digital Clock";'
+          then:
+            - text_sensor.template.publish:
+                id: active_page_sensor
+                state: "Digital Clock"
+            - lambda: 'id(active_page_select).publish_state("Digital Clock");'
+
+  - id: show_page_from_ha
+    mode: restart
+    parameters:
+      page: string
+    then:
+      - script.execute: mark_display_activity
+      - if:
+          condition:
+            lambda: 'return page == "Audio";'
+          then:
+            - lvgl.page.show: volume_page
+            - lambda: 'id(syncing_local) = true;'
+            - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
+                id: knob_encoder
+                acceleration_mode: LOW
+            - sensor.viewesmart_rotary_encoder.set_value:
+                id: knob_encoder
+                value: !lambda "return id(current_volume_percent);"
+            - script.execute: update_volume_ui
+      - if:
+          condition:
+            lambda: 'return page == "Lights";'
+          then:
+            - lvgl.page.show: brightness_page
+            - lambda: 'id(syncing_local) = true;'
+            - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
+                id: knob_encoder
+                acceleration_mode: HIGH
+            - sensor.viewesmart_rotary_encoder.set_value:
+                id: knob_encoder
+                value: !lambda "return id(current_brightness_percent);"
+            - script.execute: update_brightness_ui
+      - if:
+          condition:
+            lambda: 'return page == "Source";'
+          then:
+            - lvgl.page.show: input_page
+            - lambda: 'id(syncing_local) = true;'
+            - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
+                id: knob_encoder
+                acceleration_mode: LOW
+            - sensor.viewesmart_rotary_encoder.set_value:
+                id: knob_encoder
+                value: !lambda |-
+                  if (id(current_input_selection) == 1) return 17;
+                  if (id(current_input_selection) == 2) return 50;
+                  return 83;
+            - lambda: |-
+                if (id(current_input_selection) == 1) id(last_input_encoder_value) = 17;
+                else if (id(current_input_selection) == 2) id(last_input_encoder_value) = 50;
+                else id(last_input_encoder_value) = 83;
+            - script.execute: update_input_ui
+      - if:
+          condition:
+            lambda: 'return page == "TV";'
+          then:
+            - lvgl.page.show: tv_page
+            - script.execute: load_receiver_volume_into_tv_display
+      - if:
+          condition:
+            lambda: 'return page == "Analog Clock";'
+          then:
+            - lvgl.page.show: analog_clock_page
+            - lambda: 'id(syncing_local) = true;'
+            - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
+                id: knob_encoder
+                acceleration_mode: LOW
+            - sensor.viewesmart_rotary_encoder.set_value:
+                id: knob_encoder
+                value: 50
+            - script.execute: update_clock_pages
+      - if:
+          condition:
+            lambda: 'return page == "Digital Clock";'
+          then:
+            - lvgl.page.show: digital_clock_page
+            - lambda: 'id(syncing_local) = true;'
+            - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
+                id: knob_encoder
+                acceleration_mode: LOW
+            - sensor.viewesmart_rotary_encoder.set_value:
+                id: knob_encoder
+                value: 50
+            - script.execute: update_clock_pages
+      - script.execute: sync_active_page
+
   - id: wake_display_if_needed
     mode: restart
     then:
@@ -417,17 +625,17 @@ script:
           then:
             - switch.turn_on: display_power_switch
 
-  - id: update_apple_tv_transport_icon
+  - id: update_receiver_transport_icon
     mode: restart
     then:
       - if:
           condition:
             lambda: |-
-              if (id(apple_tv_assumed_state_active)) {
-                return id(apple_tv_assumed_playing);
+              if (id(receiver_assumed_state_active)) {
+                return id(receiver_assumed_playing);
               }
-              return id(apple_tv_state).has_state() &&
-                     id(apple_tv_state).state == "playing";
+              return id(receiver_state).has_state() &&
+                     id(receiver_state).state == "playing";
           then:
             - lvgl.image.update:
                 id: volume_play_pause_badge
@@ -435,6 +643,40 @@ script:
           else:
             - lvgl.image.update:
                 id: volume_play_pause_badge
+                src: volume_prevplaynext_icon
+
+  - id: update_tv_ui
+    mode: restart
+    then:
+      - lvgl.arc.update:
+          id: tv_volume_arc
+          value: !lambda "return id(current_volume_percent);"
+          indicator:
+            arc_color: 0xFF4D94
+      - lvgl.label.update:
+          id: tv_volume_value
+          text: !lambda |-
+            char buf[8];
+            snprintf(buf, sizeof(buf), "%d %%", id(current_volume_percent));
+            return std::string(buf);
+          text_font: montserrat_48
+          y: 200
+
+  - id: update_tv_play_pause_icon
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(tv_streamer_state).has_state() &&
+                     id(tv_streamer_state).state == "playing";
+          then:
+            - lvgl.image.update:
+                id: tv_play_pause_badge
+                src: volume_prevpausenext_icon
+          else:
+            - lvgl.image.update:
+                id: tv_play_pause_badge
                 src: volume_prevplaynext_icon
 
   - id: mark_display_activity
@@ -446,6 +688,7 @@ script:
             id(display_dimmed) = false;
             id(round_display).set_brightness(id(display_brightness));
           }
+      - script.execute: sync_display_mode_sensor
 
   - id: persist_display_timeouts
     mode: restart
@@ -461,9 +704,6 @@ script:
           condition:
             lambda: "return !id(display_enabled);"
           then:
-            - text_sensor.template.publish:
-                id: display_mode_sensor
-                state: "sleep"
             - delay: 500ms
             - if:
                 condition:
@@ -483,6 +723,9 @@ script:
       - if:
           condition:
             lambda: |-
+              if (!id(volume_page)->is_showing() && !id(tv_page)->is_showing()) {
+                return false;
+              }
               if (isnan(id(receiver_volume_level).state)) {
                 return false;
               }
@@ -505,20 +748,43 @@ script:
                 if (v > 100) v = 100;
                 id(current_volume_percent) = v;
                 id(last_sent_volume_percent) = v;
-            - if:
-                condition:
-                  lvgl.page.is_showing: volume_page
-                then:
-                  - lambda: "id(syncing_local) = true;"
-                  - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                      id: knob_encoder
-                      acceleration_mode: LOW
-                  - sensor.viewesmart_rotary_encoder.set_value:
-                      id: knob_encoder
-                      value: !lambda "return id(current_volume_percent);"
-                  - script.execute: update_volume_ui
+            - lambda: |-
+                id(last_volume_encoder_value) = id(current_volume_percent);
+                id(volume_encoder_has_previous_tick) = false;
+                id(syncing_local) = true;
+            - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
+                id: knob_encoder
+                acceleration_mode: LOW
+            - sensor.viewesmart_rotary_encoder.set_value:
+                id: knob_encoder
+                value: !lambda "return id(current_volume_percent);"
+            - script.execute: update_volume_ui
 
-  - id: send_receiver_volume_debounced
+  - id: load_receiver_volume_into_tv_display
+    mode: restart
+    then:
+      - lambda: |-
+          int volume = id(current_volume_percent);
+          if (!isnan(id(receiver_volume_level).state)) {
+            volume = (int) lroundf(id(receiver_volume_level).state * 100.0f);
+          }
+          if (volume < 0) volume = 0;
+          if (volume > id(max_volume_percent)) volume = id(max_volume_percent);
+          id(current_volume_percent) = volume;
+          id(last_sent_volume_percent) = volume;
+          id(last_volume_encoder_value) = volume;
+          id(volume_encoder_has_previous_tick) = false;
+          id(syncing_local) = true;
+      - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
+          id: knob_encoder
+          acceleration_mode: LOW
+      - sensor.viewesmart_rotary_encoder.set_value:
+          id: knob_encoder
+          value: !lambda "return id(current_volume_percent);"
+      - script.execute: update_tv_ui
+      - script.execute: update_tv_play_pause_icon
+
+  - id: send_active_volume_debounced
     mode: single
     then:
       - while:
@@ -531,12 +797,12 @@ script:
       - if:
           condition:
             lambda: |-
-              return id(receiver_volume_has_been_sent) &&
-                     (millis() - id(last_receiver_volume_send_ms)) < 500;
+              return id(media_volume_has_been_sent) &&
+                     (millis() - id(last_media_volume_send_ms)) < 500;
           then:
             - logger.log: "Volume target waiting for 500ms rate limit"
             - delay: !lambda |-
-                const uint32_t elapsed = millis() - id(last_receiver_volume_send_ms);
+                const uint32_t elapsed = millis() - id(last_media_volume_send_ms);
                 return elapsed < 500 ? 500 - elapsed : 0;
       - while:
           condition:
@@ -554,8 +820,8 @@ script:
                 args: ["id(current_volume_percent)"]
                 level: INFO
             - lambda: |-
-                id(last_receiver_volume_send_ms) = millis();
-                id(receiver_volume_has_been_sent) = true;
+                id(last_media_volume_send_ms) = millis();
+                id(media_volume_has_been_sent) = true;
             - homeassistant.action:
                 action: media_player.volume_set
                 data:
@@ -768,16 +1034,16 @@ script:
           return elapsed >= 500 ? 0 : 500 - elapsed;
       - script.execute: send_room_light_if_changed
 
-  - id: send_apple_tv_play_pause
+  - id: send_receiver_play_pause
     mode: restart
     then:
       - lambda: |-
-          bool currently_playing = id(apple_tv_assumed_state_active)
-                                     ? id(apple_tv_assumed_playing)
-                                     : (id(apple_tv_state).has_state() && id(apple_tv_state).state == "playing");
-          id(apple_tv_assumed_playing) = !currently_playing;
-          id(apple_tv_assumed_state_active) = true;
-      - script.execute: update_apple_tv_transport_icon
+          bool currently_playing = id(receiver_assumed_state_active)
+                                     ? id(receiver_assumed_playing)
+                                     : (id(receiver_state).has_state() && id(receiver_state).state == "playing");
+          id(receiver_assumed_playing) = !currently_playing;
+          id(receiver_assumed_state_active) = true;
+      - script.execute: update_receiver_transport_icon
       - homeassistant.action:
           action: media_player.media_play_pause
           data:
@@ -799,42 +1065,29 @@ script:
           data:
             entity_id: media_player.huiskamer
 
-  - id: send_apple_tv_menu
+  - id: send_tv_streamer_play_pause
     mode: restart
     then:
       - homeassistant.action:
-          action: remote.send_command
+          action: media_player.media_play_pause
           data:
-            entity_id: remote.example_apple_tv
-            command: menu
+            entity_id: media_player.tv_streamer
 
-  - id: send_tv_power_off
+  - id: send_tv_streamer_previous_track
     mode: restart
     then:
       - homeassistant.action:
-          action: button.press
+          action: media_player.media_previous_track
           data:
-            entity_id: button.example_tv_power_off
+            entity_id: media_player.tv_streamer
 
-  - id: send_tv_menu
+  - id: send_tv_streamer_next_track
     mode: restart
     then:
       - homeassistant.action:
-          action: remote.send_command
+          action: media_player.media_next_track
           data:
-            entity_id: remote.example_tv
-            device: Example_TV
-            command: Menu
-
-  - id: send_tv_ok
-    mode: restart
-    then:
-      - homeassistant.action:
-          action: remote.send_command
-          data:
-            entity_id: remote.example_tv
-            device: Example_TV
-            command: OK/select
+            entity_id: media_player.tv_streamer
 
   - id: toggle_room_loft
     mode: restart
@@ -910,6 +1163,11 @@ script:
             return std::string(buf);
           text_font: montserrat_48
           y: 200
+      - if:
+          condition:
+            lvgl.page.is_showing: tv_page
+          then:
+            - script.execute: update_tv_ui
 
   - id: update_brightness_ui
     mode: restart
@@ -1121,13 +1379,7 @@ script:
                 then:
                   - lvgl.page.show:
                       id: tv_page
-                  - lambda: "id(syncing_local) = true;"
-                  - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                      id: knob_encoder
-                      acceleration_mode: LOW
-                  - sensor.viewesmart_rotary_encoder.set_value:
-                      id: knob_encoder
-                      value: 50
+                  - script.execute: load_receiver_volume_into_tv_display
                 else:
                   - if:
                       condition:
@@ -1191,6 +1443,7 @@ script:
                                         id: knob_encoder
                                         value: !lambda "return id(current_volume_percent);"
                                     - script.execute: update_volume_ui
+      - script.execute: sync_active_page
 
   - id: cycle_mode_reverse
     mode: restart
@@ -1253,13 +1506,7 @@ script:
                             then:
                               - lvgl.page.show:
                                   id: tv_page
-                              - lambda: "id(syncing_local) = true;"
-                              - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                                  id: knob_encoder
-                                  acceleration_mode: LOW
-                              - sensor.viewesmart_rotary_encoder.set_value:
-                                  id: knob_encoder
-                                  value: 50
+                              - script.execute: load_receiver_volume_into_tv_display
                             else:
                               - if:
                                   condition:
@@ -1308,6 +1555,7 @@ script:
                                               else if (id(current_input_selection) == 2) id(last_input_encoder_value) = 50;
                                               else id(last_input_encoder_value) = 83;
                                           - script.execute: update_input_ui
+      - script.execute: sync_active_page
 
   - id: update_page_menu_drag_styles
     mode: restart
@@ -1357,7 +1605,7 @@ script:
     then:
       - lambda: |-
           static const char *const names[] = {
-            "VOLUME", "LIGHTS", "SOURCE", "TV", "ANALOG CLOCK", "DIGITAL CLOCK"
+            "AUDIO", "LIGHTS", "SOURCE", "TV", "ANALOG CLOCK", "DIGITAL CLOCK"
           };
           lv_obj_t *labels[] = {
             id(page_menu_item_minus_3),
@@ -1564,13 +1812,7 @@ script:
                             then:
                               - lvgl.page.show:
                                   id: tv_page
-                              - lambda: "id(syncing_local) = true;"
-                              - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                                  id: knob_encoder
-                                  acceleration_mode: LOW
-                              - sensor.viewesmart_rotary_encoder.set_value:
-                                  id: knob_encoder
-                                  value: 50
+                              - script.execute: load_receiver_volume_into_tv_display
                             else:
                               - if:
                                   condition:
@@ -1597,6 +1839,7 @@ script:
                                         id: knob_encoder
                                         value: 50
                                     - script.execute: update_clock_pages
+      - script.execute: sync_active_page
 
   - id: handle_page_menu_long_press
     mode: restart
@@ -1620,15 +1863,9 @@ script:
     then:
       - if:
           condition:
-            lvgl.page.is_showing: volume_page
+            lvgl.page.is_showing: brightness_page
           then:
-            - script.execute: send_apple_tv_menu
-          else:
-            - if:
-                condition:
-                  lvgl.page.is_showing: brightness_page
-                then:
-                  - script.execute: toggle_room_loft
+            - script.execute: toggle_room_loft
 
   - id: handle_knob_single_click
     mode: restart
@@ -1637,7 +1874,7 @@ script:
           condition:
             lvgl.page.is_showing: volume_page
           then:
-            - script.execute: send_apple_tv_play_pause
+            - script.execute: send_receiver_play_pause
           else:
             - if:
                 condition:
@@ -1657,6 +1894,12 @@ script:
                         - script.execute: update_brightness_ui
                         - script.execute: send_room_light_debounced
                         - script.execute: reconcile_room_brightness_after_local
+                else:
+                  - if:
+                      condition:
+                        lvgl.page.is_showing: tv_page
+                      then:
+                        - script.execute: send_tv_streamer_play_pause
 
   - id: rearm_touch_mode_switch
     mode: restart
@@ -1673,23 +1916,7 @@ script:
             lambda: "return id(tv_touch_tap_pending);"
           then:
             - lambda: "id(tv_touch_tap_pending) = false;"
-            - if:
-                condition:
-                  lambda: "return id(tv_touch_sector) == 1;"
-                then:
-                  - script.execute: send_tv_menu
-                else:
-                  - if:
-                      condition:
-                        lambda: "return id(tv_touch_sector) == 2;"
-                      then:
-                        - script.execute: send_tv_power_off
-                      else:
-                        - if:
-                            condition:
-                              lambda: "return id(tv_touch_sector) == 3;"
-                            then:
-                              - script.execute: send_tv_ok
+            - script.execute: send_tv_streamer_play_pause
 
   - id: handle_center_touch_tap
     mode: restart
@@ -1714,9 +1941,16 @@ script:
                         lvgl.page.is_showing: volume_page
                       then:
                         - logger.log: "CENTER TAP PLAY/PAUSE"
-                        - script.execute: send_apple_tv_play_pause
+                        - script.execute: send_receiver_play_pause
                       else:
-                        - logger.log: "CENTER TAP"
+                        - if:
+                            condition:
+                              lvgl.page.is_showing: tv_page
+                            then:
+                              - logger.log: "TV CENTER TAP PLAY/PAUSE"
+                              - script.execute: send_tv_streamer_play_pause
+                            else:
+                              - logger.log: "CENTER TAP"
             - script.execute: rearm_touch_mode_switch
 
 i2c:
@@ -1797,15 +2031,17 @@ sensor:
         - script.execute: mark_display_activity
         - if:
             condition:
-              lvgl.page.is_showing: volume_page
+              lambda: |-
+                return id(volume_page)->is_showing() || id(tv_page)->is_showing();
             then:
               - logger.log:
-                  format: "Volume encoder event: raw=%d, target=%d, syncing=%d, menu=%d"
+                  format: "Media volume encoder event: raw=%d, target=%d, syncing=%d, menu=%d"
                   args: ["(int)x", "id(current_volume_percent)", "id(syncing_local) ? 1 : 0", "id(page_menu_active) ? 1 : 0"]
                   level: INFO
         - if:
             condition:
-              lambda: "return !id(volume_page)->is_showing();"
+              lambda: |-
+                return !id(volume_page)->is_showing() && !id(tv_page)->is_showing();
             then:
               - lambda: |-
                   id(last_volume_encoder_value) = (int) x;
@@ -1822,7 +2058,7 @@ sensor:
                   expected = id(current_brightness_percent);
                 } else if (id(input_page)->is_showing()) {
                   expected = id(last_input_encoder_value);
-                } else if (id(volume_page)->is_showing()) {
+                } else if (id(volume_page)->is_showing() || id(tv_page)->is_showing()) {
                   expected = std::min(id(current_volume_percent), id(max_volume_percent));
                 }
 
@@ -1831,7 +2067,7 @@ sensor:
             then:
               - lambda: |-
                   // Ignore only the value published by a programmatic set_value.
-                  if (id(volume_page)->is_showing()) {
+                  if (id(volume_page)->is_showing() || id(tv_page)->is_showing()) {
                     id(last_volume_encoder_value) = (int) x;
                     id(volume_encoder_has_previous_tick) = false;
                   }
@@ -1839,7 +2075,8 @@ sensor:
             else:
               - if:
                   condition:
-                    lvgl.page.is_showing: volume_page
+                    lambda: |-
+                      return id(volume_page)->is_showing() || id(tv_page)->is_showing();
                   then:
                     - if:
                         condition:
@@ -1907,7 +2144,7 @@ sensor:
                                     format: "Volume target changed: %d%% (knob step=%d%%); HA send queued"
                                     args: ["id(current_volume_percent)", "id(volume_encoder_step_percent)"]
                                     level: INFO
-                                - script.execute: send_receiver_volume_debounced
+                                - script.execute: send_active_volume_debounced
               - if:
                   condition:
                     lvgl.page.is_showing: input_page
@@ -2077,7 +2314,7 @@ sensor:
                                                                   format: "Volume target changed: %d%%; HA send queued"
                                                                   args: ["id(current_volume_percent)"]
                                                                   level: INFO
-                                                              - script.execute: send_receiver_volume_debounced
+                                                              - script.execute: send_active_volume_debounced
 
 number:
   - platform: template
@@ -2150,6 +2387,24 @@ number:
       - script.execute: mark_display_activity
       - script.execute: persist_display_timeouts
 
+select:
+  - platform: template
+    id: active_page_select
+    name: "Dial Page"
+    options:
+      - "Audio"
+      - "Lights"
+      - "Source"
+      - "TV"
+      - "Analog Clock"
+      - "Digital Clock"
+    initial_option: "Audio"
+    optimistic: false
+    set_action:
+      - script.execute:
+          id: show_page_from_ha
+          page: !lambda "return x;"
+
 switch:
   - platform: template
     id: display_power_switch
@@ -2164,6 +2419,7 @@ switch:
           id(display_dimmed) = false;
           id(round_display).set_brightness(id(display_brightness));
           id(last_user_interaction_ms) = millis();
+      - script.execute: sync_display_mode_sensor
       - lvgl.resume:
       - script.execute: update_volume_ui
       - script.execute: update_brightness_ui
@@ -2174,6 +2430,7 @@ switch:
           id(display_enabled) = false;
           id(display_dimmed) = false;
           id(round_display).set_brightness(0);
+      - script.execute: sync_display_mode_sensor
       - lvgl.pause:
       - script.execute: enter_deep_sleep_when_display_off
 
@@ -2259,9 +2516,16 @@ touchscreen:
             - logger.log: "SWIPE LEFT"
             - if:
                 condition:
-                  lvgl.page.is_showing: volume_page
+                  lambda: |-
+                    return id(volume_page)->is_showing() || id(tv_page)->is_showing();
                 then:
-                  - script.execute: send_receiver_next_track
+                  - if:
+                      condition:
+                        lvgl.page.is_showing: tv_page
+                      then:
+                        - script.execute: send_tv_streamer_next_track
+                      else:
+                        - script.execute: send_receiver_next_track
   on_swipe_right:
     then:
       - lambda: "id(center_touch_tap_pending) = false;"
@@ -2276,9 +2540,16 @@ touchscreen:
             - logger.log: "SWIPE RIGHT"
             - if:
                 condition:
-                  lvgl.page.is_showing: volume_page
+                  lambda: |-
+                    return id(volume_page)->is_showing() || id(tv_page)->is_showing();
                 then:
-                  - script.execute: send_receiver_previous_track
+                  - if:
+                      condition:
+                        lvgl.page.is_showing: tv_page
+                      then:
+                        - script.execute: send_tv_streamer_previous_track
+                      else:
+                        - script.execute: send_receiver_previous_track
   on_swipe_up:
     then:
       - lambda: "id(center_touch_tap_pending) = false;"
@@ -2339,19 +2610,7 @@ touchscreen:
                 condition:
                   lvgl.page.is_showing: tv_page
                 then:
-                  - lambda: |-
-                      const float dx = touch.x - 233.0f;
-                      const float dy = 233.0f - touch.y;
-                      float angle = atan2f(dy, dx) * 180.0f / 3.14159265f;
-                      if (angle < 0.0f) angle += 360.0f;
-                      if (angle >= 150.0f && angle < 270.0f) {
-                        id(tv_touch_sector) = 1;
-                      } else if (angle >= 30.0f && angle < 150.0f) {
-                        id(tv_touch_sector) = 2;
-                      } else {
-                        id(tv_touch_sector) = 3;
-                      }
-                      id(tv_touch_tap_pending) = true;
+                  - lambda: "id(tv_touch_tap_pending) = true;"
                   - script.execute: handle_tv_touch_tap
                 else:
                   - if:
@@ -2381,6 +2640,7 @@ interval:
                 id(display_dimmed) = true;
                 const int brightness = (id(display_dim_brightness_percent) * 255 + 50) / 100;
                 id(round_display).set_brightness(brightness);
+            - script.execute: sync_display_mode_sensor
       - if:
           condition:
             lambda: |-
@@ -2400,16 +2660,33 @@ text_sensor:
       if (!id(display_enabled)) return {"sleep"};
       if (id(display_dimmed)) return {"dimmed"};
       return {"active"};
-    update_interval: 1s
+    update_interval: never
+
+  - platform: template
+    id: active_page_sensor
+    name: "Dial Active Page"
+    icon: mdi:page-layout-body
+    entity_category: diagnostic
+    lambda: |-
+      return {"unknown"};
+    update_interval: never
 
   - platform: homeassistant
-    id: apple_tv_state
+    id: receiver_state
     entity_id: media_player.huiskamer
     internal: true
     on_value:
       then:
-        - lambda: "id(apple_tv_assumed_state_active) = false;"
-        - script.execute: update_apple_tv_transport_icon
+        - lambda: "id(receiver_assumed_state_active) = false;"
+        - script.execute: update_receiver_transport_icon
+
+  - platform: homeassistant
+    id: tv_streamer_state
+    entity_id: media_player.tv_streamer
+    internal: true
+    on_value:
+      then:
+        - script.execute: update_tv_play_pause_icon
 
   - platform: homeassistant
     id: receiver_source_list
@@ -2518,6 +2795,14 @@ lvgl:
             radius: 0
             pad_all: 0
             border_width: 0
+
+        - label:
+            id: volume_title
+            align: CENTER
+            y: -140
+            text: "AUDIO"
+            text_font: montserrat_28
+            text_color: 0xFFFFFF
 
         - arc:
             id: volume_arc
@@ -2788,7 +3073,7 @@ lvgl:
             border_width: 0
 
         - arc:
-            id: tv_arc_1_bg
+            id: tv_volume_arc
             align: CENTER
             width: 465
             height: 465
@@ -2798,125 +3083,40 @@ lvgl:
             adjustable: false
             arc_width: 18
             arc_rounded: true
-            arc_color: 0xFF4FA3
-            arc_opa: COVER
-            start_angle: 90
-            end_angle: 210
+            arc_color: 0x2A2A2A
+            start_angle: 120
+            end_angle: 60
             indicator:
-              arc_opa: TRANSP
+              arc_color: 0xFF4D94
+              arc_width: 18
+              arc_rounded: true
             knob:
-              bg_opa: TRANSP
-              border_width: 0
-              pad_all: 0
-              shadow_width: 0
-
-        - arc:
-            id: tv_arc_2_bg
-            align: CENTER
-            width: 465
-            height: 465
-            min_value: 0
-            max_value: 100
-            value: 100
-            adjustable: false
-            arc_width: 18
-            arc_rounded: true
-            arc_color: 0xFF4FA3
-            arc_opa: COVER
-            start_angle: 210
-            end_angle: 330
-            indicator:
-              arc_opa: TRANSP
-            knob:
-              bg_opa: TRANSP
-              border_width: 0
-              pad_all: 0
-              shadow_width: 0
-
-        - arc:
-            id: tv_arc_3_bg
-            align: CENTER
-            width: 465
-            height: 465
-            min_value: 0
-            max_value: 100
-            value: 100
-            adjustable: false
-            arc_width: 18
-            arc_rounded: true
-            arc_color: 0xFF4FA3
-            arc_opa: COVER
-            start_angle: 330
-            end_angle: 90
-            indicator:
-              arc_opa: TRANSP
-            knob:
-              bg_opa: TRANSP
-              border_width: 0
-              pad_all: 0
-              shadow_width: 0
-
-        - line:
-            id: tv_divider_bottom
-            points:
-              - 233, 413
-              - 233, 313
-            line_width: 4
-            line_color: 0x1E1E1E
-            line_rounded: false
-
-        - line:
-            id: tv_divider_left
-            points:
-              - 77, 144
-              - 136, 178
-            line_width: 4
-            line_color: 0x1E1E1E
-            line_rounded: false
-
-        - line:
-            id: tv_divider_right
-            points:
-              - 389, 144
-              - 330, 178
-            line_width: 4
-            line_color: 0x1E1E1E
-            line_rounded: false
+              bg_color: 0xD84DFF
+              radius: 20
+              pad_all: 4
+              shadow_width: 24
+              shadow_opa: 60%
 
         - label:
             id: tv_title
             align: CENTER
-            y: 0
+            y: -140
             text: "TV"
-            text_font: montserrat_42
-            text_color: 0xFFFFFF
-
-        - label:
-            id: tv_label_1
-            align: CENTER
-            x: -107
-            y: 71
-            text: "MENU"
             text_font: montserrat_28
             text_color: 0xFFFFFF
 
         - label:
-            id: tv_label_2
+            id: tv_volume_value
             align: CENTER
-            x: 0
-            y: -120
-            text: "POWER"
-            text_font: montserrat_28
+            y: 200
+            text: "50 %"
+            text_font: montserrat_48
             text_color: 0xFFFFFF
 
-        - label:
-            id: tv_label_3
+        - image:
+            id: tv_play_pause_badge
+            src: volume_prevplaynext_icon
             align: CENTER
-            x: 117
-            y: 71
-            text: "OK"
-            text_font: montserrat_28
-            text_color: 0xFFFFFF
 
     - id: analog_clock_page
       widgets:
@@ -3610,7 +3810,7 @@ lvgl:
                   align: CENTER
                   y: 0
                   width: 420
-                  text: "VOLUME"
+                  text: "AUDIO"
                   text_align: CENTER
                   text_font: montserrat_42
                   text_color: 0xFFFFFF
