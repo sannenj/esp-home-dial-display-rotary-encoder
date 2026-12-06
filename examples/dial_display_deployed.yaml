@@ -98,6 +98,25 @@ esp32:
   framework:
     type: esp-idf
 
+preferences:
+  id: dial_preferences
+  flash_write_interval: 1min
+
+deep_sleep:
+  id: dial_deep_sleep
+  esp32_ext1_wakeup:
+    mode: ANY_LOW
+    pins:
+      - pin:
+          number: GPIO4
+          mode:
+            input: true
+            pullup: true
+          allow_other_uses: true
+  on_wake:
+    then:
+      - logger.log: "Woke from deep sleep via touchscreen"
+
 logger:
 
 api:
@@ -378,16 +397,6 @@ globals:
     restore_value: no
     initial_value: "0"
 
-  - id: display_dim_timeout_ms
-    type: uint32_t
-    restore_value: no
-    initial_value: "15000"
-
-  - id: display_idle_timeout_ms
-    type: uint32_t
-    restore_value: no
-    initial_value: "600000"
-
   - id: apple_tv_assumed_state_active
     type: bool
     restore_value: no
@@ -437,6 +446,33 @@ script:
             id(display_dimmed) = false;
             id(round_display).set_brightness(id(display_brightness));
           }
+
+  - id: persist_display_timeouts
+    mode: restart
+    then:
+      - delay: 2s
+      - component.update: dial_preferences
+
+  - id: enter_deep_sleep_when_display_off
+    mode: restart
+    then:
+      - delay: 1s
+      - if:
+          condition:
+            lambda: "return !id(display_enabled);"
+          then:
+            - text_sensor.template.publish:
+                id: display_mode_sensor
+                state: "sleep"
+            - delay: 500ms
+            - if:
+                condition:
+                  lambda: "return !id(display_enabled);"
+                then:
+                  - logger.log: "Entering deep sleep until touchscreen input"
+                  - deep_sleep.enter:
+                      id: dial_deep_sleep
+
   - id: sync_receiver_volume_to_display
     mode: restart
     then:
@@ -2080,6 +2116,40 @@ number:
             id(round_display).set_brightness(brightness);
           }
 
+  - platform: template
+    id: display_dim_timeout
+    name: "Dial Display Dim Timeout"
+    icon: mdi:timer-sand
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: 15
+    min_value: 1
+    max_value: 55
+    step: 1
+    mode: slider
+    unit_of_measurement: "s"
+    set_action:
+      - script.execute: mark_display_activity
+      - script.execute: persist_display_timeouts
+
+  - platform: template
+    id: display_sleep_timeout
+    name: "Dial Display Sleep Timeout"
+    icon: mdi:sleep
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: 30
+    min_value: 1
+    max_value: 60
+    step: 1
+    mode: slider
+    unit_of_measurement: "min"
+    set_action:
+      - script.execute: mark_display_activity
+      - script.execute: persist_display_timeouts
+
 switch:
   - platform: template
     id: display_power_switch
@@ -2105,6 +2175,7 @@ switch:
           id(display_dimmed) = false;
           id(round_display).set_brightness(0);
       - lvgl.pause:
+      - script.execute: enter_deep_sleep_when_display_off
 
 binary_sensor:
   - platform: homeassistant
@@ -2167,7 +2238,12 @@ touchscreen:
   platform: viewesmart_touchscreen
   id: board_touch
   display: round_display
-  interrupt_pin: GPIO4
+  interrupt_pin:
+    number: GPIO4
+    mode:
+      input: true
+      pullup: true
+    allow_other_uses: true
   update_interval: 16ms
   on_swipe_left:
     then:
@@ -2296,9 +2372,10 @@ interval:
           condition:
             lambda: |-
               const uint32_t idle_ms = millis() - id(last_user_interaction_ms);
+              const uint32_t dim_timeout_ms = static_cast<uint32_t>(id(display_dim_timeout).state * 1000.0f);
+              const uint32_t sleep_timeout_ms = static_cast<uint32_t>(id(display_sleep_timeout).state * 60000.0f);
               return id(display_enabled) && !id(display_dimmed) &&
-                     idle_ms >= id(display_dim_timeout_ms) &&
-                     idle_ms < id(display_idle_timeout_ms);
+                     idle_ms >= dim_timeout_ms && idle_ms < sleep_timeout_ms;
           then:
             - lambda: |-
                 id(display_dimmed) = true;
@@ -2307,8 +2384,9 @@ interval:
       - if:
           condition:
             lambda: |-
+              const uint32_t sleep_timeout_ms = static_cast<uint32_t>(id(display_sleep_timeout).state * 60000.0f);
               return id(display_enabled) &&
-                     (millis() - id(last_user_interaction_ms)) >= id(display_idle_timeout_ms);
+                     (millis() - id(last_user_interaction_ms)) >= sleep_timeout_ms;
           then:
             - switch.turn_off: display_power_switch
 
