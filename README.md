@@ -36,14 +36,6 @@ Tested with ESPHome 2026.9.1: both example configurations validate, and the full
 
 The example includes Home Assistant API encryption and OTA updates, but no personal credentials. Never commit your `secrets.yaml`. Control limits, such as maximum volume, are examples you should review for your setup. Display wake/sleep rules based on room presence or TV use belong to your own Home Assistant automations; they are not supplied as a ready-made package here.
 
-The deployed-device snapshot also dims on inactivity and enters deep sleep after its configured timeout. Its dim and sleep timeouts are adjustable in Home Assistant and persisted to flash; defaults are 15 seconds and 30 minutes. Touch is the only wake source. Knob and button inputs are unavailable during deep sleep; button wake is omitted because the button uses ESP32-S3 strapping pin GPIO0.
-
-The deployed snapshot reports its display mode and active page to Home Assistant. The `Dial Page` select can switch among the Audio, Lights, Source, TV, Ventilation, and clock pages while the dial is awake.
-
-On the Ventilation page, turn the knob to select CNT1, CNT2 or CNT3 via `select.home_ducobox_ventilation_state`. Its green, three-segment arc and percentage show the target flow reported by the `percentage` attribute of `fan.ducobox_2`, rather than assuming a flow for the selected mode.
-
-The TV page uses the same volume source and target as the Audio page, `media_player.huiskamer`. A tap or knob click toggles play/pause on `media_player.tv_streamer`, and horizontal swipes change tracks. The page reuses the volume dial and playback indicator.
-
 ### Encoder behaviour
 
 The knob exposes incremental A/B quadrature signals rather than an absolute angle. Direction comes from their relative phase; `resolution` controls how many logical steps are reported per quadrature cycle. Synchronising the logical value preserves the hardware count and partial cycle. Do not equate the resolution setting with the number of physical detents per turn.

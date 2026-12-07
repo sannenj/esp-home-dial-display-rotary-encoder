@@ -1,8 +1,9 @@
 # Deployed Dial Display configuration; keep credentials in secrets.yaml.
 external_components:
   - source:
-      type: local
-      path: ../components
+      type: git
+      url: https://github.com/sannenj/esp-home-dial-display-rotary-encoder.git
+      ref: copilot/dial-compiler-warnings
     components:
       - viewesmart_rotary_encoder
       - viewesmart_knob_button
@@ -46,6 +47,9 @@ esphome:
           id(last_input_encoder_value) = 17;
           id(light_on) = false;
           id(room_light_state_initialized) = false;
+          if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_EXT1) {
+            id(automatic_clock_active) = false;
+          }
       - sensor.viewesmart_rotary_encoder.set_value:
           id: knob_encoder
           value: 50
@@ -82,13 +86,18 @@ esphome:
           text: "SOURCE"
           y: 0
 
-      - lvgl.page.show: volume_page
+      - lvgl.page.show: digital_clock_page
       - lambda: |-
           id(display_enabled) = true;
           id(round_display).set_brightness(id(display_brightness));
           id(last_user_interaction_ms) = millis();
       - script.execute: sync_display_mode_sensor
       - script.execute: sync_active_page
+      - script.execute: update_clock_pages
+      - script.execute:
+          id: clamp_clock_timeout
+          dim_seconds: !lambda "return id(display_dim_timeout).state;"
+          sleep_minutes: !lambda "return id(display_sleep_timeout).state;"
       - lvgl.resume:
       - script.execute: update_receiver_transport_icon
       - number.set:
@@ -131,7 +140,7 @@ logger:
 
 api:
   encryption:
-    key: !secret api_encryption_key
+    key: !secret dial_display__dial_display__encryption_key
 
 ota:
   - platform: esphome
@@ -412,6 +421,29 @@ globals:
     restore_value: no
     initial_value: "0"
 
+  - id: clock_timeout_seconds
+    type: int
+    restore_value: yes
+    initial_value: "60"
+
+  - id: automatic_clock_active
+    type: bool
+    restore_value: yes
+    storage: rtc
+    initial_value: "false"
+
+  - id: page_before_automatic_clock
+    type: std::string
+    restore_value: yes
+    storage: rtc
+    max_restore_data_length: 16
+    initial_value: '"Digital Clock"'
+
+  - id: suppress_clock_return_click
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
   - id: receiver_assumed_state_active
     type: bool
     restore_value: no
@@ -561,6 +593,11 @@ script:
     parameters:
       page: string
     then:
+      - lambda: |-
+          id(automatic_clock_active) = false;
+          id(page_menu_active) = false;
+          id(page_menu_drag_active) = false;
+          id(page_menu_drag_offset) = 0;
       - script.execute: mark_display_activity
       - if:
           condition:
@@ -799,6 +836,24 @@ script:
     then:
       - delay: 2s
       - component.update: dial_preferences
+
+  - id: clamp_clock_timeout
+    mode: restart
+    parameters:
+      dim_seconds: float
+      sleep_minutes: float
+    then:
+      - lambda: |-
+          const int minimum = (int) dim_seconds + 1;
+          const int maximum = (int) (sleep_minutes * 60) - 1;
+          id(clock_timeout_seconds) = std::max(minimum, std::min(maximum, id(clock_timeout_seconds)));
+      - lambda: "id(display_clock_timeout).publish_state(id(clock_timeout_seconds));"
+
+  - id: clear_clock_return_click
+    mode: restart
+    then:
+      - delay: 1200ms
+      - lambda: "id(suppress_clock_return_click) = false;"
 
   - id: enter_deep_sleep_when_display_off
     mode: restart
@@ -1204,11 +1259,11 @@ script:
     then:
       - lvgl.label.update:
           id: digital_clock_value
-          text: !lambda |-
-            if (!id(homeassistant_time).now().is_valid()) {
+          text: !lambda |
+            auto now = id(homeassistant_time).now();
+            if (!now.is_valid() || now.hour >= 24 || now.minute >= 60) {
               return std::string("--:--");
             }
-            auto now = id(homeassistant_time).now();
             char buf[6];
             snprintf(buf, sizeof(buf), "%02d:%02d", now.hour, now.minute);
             return std::string(buf);
@@ -1217,14 +1272,14 @@ script:
           points:
             - x: 233
               y: 233
-            - x: !lambda |-
+            - x: !lambda |
                 float angle = -90.0f;
                 if (id(homeassistant_time).now().is_valid()) {
                   auto now = id(homeassistant_time).now();
                   angle = ((now.hour % 12) + (now.minute / 60.0f)) * 30.0f - 90.0f;
                 }
                 return (int) lroundf(233.0f + cosf(angle * 3.14159265f / 180.0f) * 98.0f);
-              y: !lambda |-
+              y: !lambda |
                 float angle = -90.0f;
                 if (id(homeassistant_time).now().is_valid()) {
                   auto now = id(homeassistant_time).now();
@@ -1236,14 +1291,14 @@ script:
           points:
             - x: 233
               y: 233
-            - x: !lambda |-
+            - x: !lambda |
                 float angle = -90.0f;
                 if (id(homeassistant_time).now().is_valid()) {
                   auto now = id(homeassistant_time).now();
                   angle = now.minute * 6.0f - 90.0f;
                 }
                 return (int) lroundf(233.0f + cosf(angle * 3.14159265f / 180.0f) * 150.0f);
-              y: !lambda |-
+              y: !lambda |
                 float angle = -90.0f;
                 if (id(homeassistant_time).now().is_valid()) {
                   auto now = id(homeassistant_time).now();
@@ -1462,223 +1517,30 @@ script:
   - id: cycle_mode
     mode: restart
     then:
-      - if:
-          condition:
-            lvgl.page.is_showing: ventilation_page
-          then:
-            - script.execute:
-                id: show_page_from_ha
-                page: "Analog Clock"
-          else:
-            - script.execute: cycle_mode_existing
-
-  - id: cycle_mode_existing
-    mode: restart
-    then:
-      - if:
-          condition:
-            lvgl.page.is_showing: volume_page
-          then:
-            - lvgl.page.show:
-                id: brightness_page
-            - lambda: "id(syncing_local) = true;"
-            - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                id: knob_encoder
-                acceleration_mode: HIGH
-            - sensor.viewesmart_rotary_encoder.set_value:
-                id: knob_encoder
-                value: !lambda "return id(current_brightness_percent);"
-            - script.execute: update_brightness_ui
-          else:
-            - if:
-                condition:
-                  lvgl.page.is_showing: brightness_page
-                then:
-                  - lvgl.page.show:
-                      id: tv_page
-                  - script.execute: load_receiver_volume_into_tv_display
-                else:
-                  - if:
-                      condition:
-                        lvgl.page.is_showing: tv_page
-                      then:
-                        - script.execute:
-                            id: show_page_from_ha
-                            page: "Ventilation"
-                      else:
-                        - if:
-                            condition:
-                              lvgl.page.is_showing: analog_clock_page
-                            then:
-                              - lvgl.page.show:
-                                  id: digital_clock_page
-                              - lambda: "id(syncing_local) = true;"
-                              - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                                  id: knob_encoder
-                                  acceleration_mode: LOW
-                              - sensor.viewesmart_rotary_encoder.set_value:
-                                  id: knob_encoder
-                                  value: 50
-                              - script.execute: update_clock_pages
-                            else:
-                              - if:
-                                  condition:
-                                    lvgl.page.is_showing: digital_clock_page
-                                  then:
-                                    - lvgl.page.show:
-                                        id: input_page
-                                    - lambda: "id(syncing_local) = true;"
-                                    - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                                        id: knob_encoder
-                                        acceleration_mode: LOW
-                                    - sensor.viewesmart_rotary_encoder.set_value:
-                                        id: knob_encoder
-                                        value: !lambda |-
-                                          if (id(current_input_selection) == 1) return 17;
-                                          if (id(current_input_selection) == 2) return 50;
-                                          return 83;
-                                    - lambda: |-
-                                        if (id(current_input_selection) == 1) id(last_input_encoder_value) = 17;
-                                        else if (id(current_input_selection) == 2) id(last_input_encoder_value) = 50;
-                                        else id(last_input_encoder_value) = 83;
-                                    - script.execute: update_input_ui
-                                  else:
-                                    - lvgl.page.show:
-                                        id: volume_page
-                                    - lambda: "id(syncing_local) = true;"
-                                    - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                                        id: knob_encoder
-                                        acceleration_mode: LOW
-                                    - sensor.viewesmart_rotary_encoder.set_value:
-                                        id: knob_encoder
-                                        value: !lambda "return id(current_volume_percent);"
-                                    - script.execute: update_volume_ui
-      - script.execute: sync_active_page
+      - script.execute:
+          id: show_page_from_ha
+          page: !lambda |-
+            if (id(digital_clock_page)->is_showing()) return "Lights";
+            if (id(brightness_page)->is_showing()) return "Ventilation";
+            if (id(ventilation_page)->is_showing()) return "Analog Clock";
+            if (id(analog_clock_page)->is_showing()) return "TV";
+            if (id(tv_page)->is_showing()) return "Source";
+            if (id(input_page)->is_showing()) return "Audio";
+            return "Digital Clock";
 
   - id: cycle_mode_reverse
     mode: restart
     then:
-      - if:
-          condition:
-            lvgl.page.is_showing: ventilation_page
-          then:
-            - script.execute:
-                id: show_page_from_ha
-                page: "TV"
-          else:
-            - script.execute: cycle_mode_reverse_existing
-
-  - id: cycle_mode_reverse_existing
-    mode: restart
-    then:
-      - if:
-          condition:
-            lvgl.page.is_showing: volume_page
-          then:
-            - lvgl.page.show:
-                id: input_page
-            - lambda: "id(syncing_local) = true;"
-            - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                id: knob_encoder
-                acceleration_mode: LOW
-            - sensor.viewesmart_rotary_encoder.set_value:
-                id: knob_encoder
-                value: !lambda |-
-                  if (id(current_input_selection) == 1) return 17;
-                  if (id(current_input_selection) == 2) return 50;
-                  return 83;
-            - lambda: |-
-                if (id(current_input_selection) == 1) id(last_input_encoder_value) = 17;
-                else if (id(current_input_selection) == 2) id(last_input_encoder_value) = 50;
-                else id(last_input_encoder_value) = 83;
-            - script.execute: update_input_ui
-          else:
-            - if:
-                condition:
-                  lvgl.page.is_showing: brightness_page
-                then:
-                  - lvgl.page.show:
-                      id: volume_page
-                  - lambda: "id(syncing_local) = true;"
-                  - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                      id: knob_encoder
-                      acceleration_mode: LOW
-                  - sensor.viewesmart_rotary_encoder.set_value:
-                      id: knob_encoder
-                      value: !lambda "return id(current_volume_percent);"
-                  - script.execute: update_volume_ui
-                else:
-                  - if:
-                      condition:
-                        lvgl.page.is_showing: tv_page
-                      then:
-                        - lvgl.page.show:
-                            id: brightness_page
-                        - lambda: "id(syncing_local) = true;"
-                        - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                            id: knob_encoder
-                            acceleration_mode: HIGH
-                        - sensor.viewesmart_rotary_encoder.set_value:
-                            id: knob_encoder
-                            value: !lambda "return id(current_brightness_percent);"
-                        - script.execute: update_brightness_ui
-                      else:
-                        - if:
-                            condition:
-                              lvgl.page.is_showing: analog_clock_page
-                            then:
-                              - script.execute:
-                                  id: show_page_from_ha
-                                  page: "Ventilation"
-                            else:
-                              - if:
-                                  condition:
-                                    lvgl.page.is_showing: digital_clock_page
-                                  then:
-                                    - lvgl.page.show:
-                                        id: analog_clock_page
-                                    - lambda: "id(syncing_local) = true;"
-                                    - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                                        id: knob_encoder
-                                        acceleration_mode: LOW
-                                    - sensor.viewesmart_rotary_encoder.set_value:
-                                        id: knob_encoder
-                                        value: 50
-                                    - script.execute: update_clock_pages
-                                  else:
-                                    - if:
-                                        condition:
-                                          lvgl.page.is_showing: input_page
-                                        then:
-                                          - lvgl.page.show:
-                                              id: digital_clock_page
-                                          - lambda: "id(syncing_local) = true;"
-                                          - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                                              id: knob_encoder
-                                              acceleration_mode: LOW
-                                          - sensor.viewesmart_rotary_encoder.set_value:
-                                              id: knob_encoder
-                                              value: 50
-                                          - script.execute: update_clock_pages
-                                        else:
-                                          - lvgl.page.show:
-                                              id: input_page
-                                          - lambda: "id(syncing_local) = true;"
-                                          - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                                              id: knob_encoder
-                                              acceleration_mode: LOW
-                                          - sensor.viewesmart_rotary_encoder.set_value:
-                                              id: knob_encoder
-                                              value: !lambda |-
-                                                if (id(current_input_selection) == 1) return 17;
-                                                if (id(current_input_selection) == 2) return 50;
-                                                return 83;
-                                          - lambda: |-
-                                              if (id(current_input_selection) == 1) id(last_input_encoder_value) = 17;
-                                              else if (id(current_input_selection) == 2) id(last_input_encoder_value) = 50;
-                                              else id(last_input_encoder_value) = 83;
-                                          - script.execute: update_input_ui
-      - script.execute: sync_active_page
+      - script.execute:
+          id: show_page_from_ha
+          page: !lambda |-
+            if (id(digital_clock_page)->is_showing()) return "Audio";
+            if (id(volume_page)->is_showing()) return "Source";
+            if (id(input_page)->is_showing()) return "TV";
+            if (id(tv_page)->is_showing()) return "Analog Clock";
+            if (id(analog_clock_page)->is_showing()) return "Ventilation";
+            if (id(ventilation_page)->is_showing()) return "Lights";
+            return "Digital Clock";
 
   - id: update_page_menu_drag_styles
     mode: restart
@@ -1728,7 +1590,7 @@ script:
     then:
       - lambda: |-
           static const char *const names[] = {
-            "AUDIO", "LIGHTS", "SOURCE", "TV", "VENTILATION", "ANALOG CLOCK", "DIGITAL CLOCK"
+            "DIGITAL CLOCK", "LIGHTS", "VENTILATION", "ANALOG CLOCK", "TV", "SOURCE", "AUDIO"
           };
           lv_obj_t *labels[] = {
             id(page_menu_item_minus_2),
@@ -1819,11 +1681,12 @@ script:
   - id: open_page_menu
     mode: restart
     then:
+      - lambda: "id(automatic_clock_active) = false;"
       - if:
           condition:
             lvgl.page.is_showing: volume_page
           then:
-            - lambda: "id(page_menu_selection) = 0;"
+            - lambda: "id(page_menu_selection) = 6;"
       - if:
           condition:
             lvgl.page.is_showing: brightness_page
@@ -1833,27 +1696,27 @@ script:
           condition:
             lvgl.page.is_showing: input_page
           then:
-            - lambda: "id(page_menu_selection) = 2;"
+            - lambda: "id(page_menu_selection) = 5;"
       - if:
           condition:
             lvgl.page.is_showing: tv_page
           then:
-            - lambda: "id(page_menu_selection) = 3;"
+            - lambda: "id(page_menu_selection) = 4;"
       - if:
           condition:
             lvgl.page.is_showing: ventilation_page
           then:
-            - lambda: "id(page_menu_selection) = 4;"
+            - lambda: "id(page_menu_selection) = 2;"
       - if:
           condition:
             lvgl.page.is_showing: analog_clock_page
           then:
-            - lambda: "id(page_menu_selection) = 5;"
+            - lambda: "id(page_menu_selection) = 3;"
       - if:
           condition:
             lvgl.page.is_showing: digital_clock_page
           then:
-            - lambda: "id(page_menu_selection) = 6;"
+            - lambda: "id(page_menu_selection) = 0;"
       - lambda: |-
           id(page_menu_origin) = id(page_menu_selection);
           id(page_menu_active) = true;
@@ -1878,113 +1741,17 @@ script:
   - id: show_page_menu_selection
     mode: restart
     then:
-      - if:
-          condition:
-            lambda: "return id(page_menu_selection) == 4;"
-          then:
-            - lambda: |-
-                id(page_menu_active) = false;
-                id(page_menu_drag_active) = false;
-                id(page_menu_drag_offset) = 0;
-            - script.execute:
-                id: show_page_from_ha
-                page: "Ventilation"
-          else:
-            - script.execute: show_existing_page_menu_selection
-
-  - id: show_existing_page_menu_selection
-    mode: restart
-    then:
       - lambda: |-
           id(page_menu_active) = false;
           id(page_menu_drag_active) = false;
           id(page_menu_drag_offset) = 0;
-      - if:
-          condition:
-            lambda: "return id(page_menu_selection) == 0;"
-          then:
-            - lvgl.page.show:
-                id: volume_page
-            - lambda: "id(syncing_local) = true;"
-            - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                id: knob_encoder
-                acceleration_mode: LOW
-            - sensor.viewesmart_rotary_encoder.set_value:
-                id: knob_encoder
-                value: !lambda "return id(current_volume_percent);"
-            - script.execute: update_volume_ui
-          else:
-            - if:
-                condition:
-                  lambda: "return id(page_menu_selection) == 1;"
-                then:
-                  - lvgl.page.show:
-                      id: brightness_page
-                  - lambda: "id(syncing_local) = true;"
-                  - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                      id: knob_encoder
-                      acceleration_mode: HIGH
-                  - sensor.viewesmart_rotary_encoder.set_value:
-                      id: knob_encoder
-                      value: !lambda "return id(current_brightness_percent);"
-                  - script.execute: update_brightness_ui
-                else:
-                  - if:
-                      condition:
-                        lambda: "return id(page_menu_selection) == 2;"
-                      then:
-                        - lvgl.page.show:
-                            id: input_page
-                        - lambda: "id(syncing_local) = true;"
-                        - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                            id: knob_encoder
-                            acceleration_mode: LOW
-                        - sensor.viewesmart_rotary_encoder.set_value:
-                            id: knob_encoder
-                            value: !lambda |-
-                              if (id(current_input_selection) == 1) return 17;
-                              if (id(current_input_selection) == 2) return 50;
-                              return 83;
-                        - lambda: |-
-                            if (id(current_input_selection) == 1) id(last_input_encoder_value) = 17;
-                            else if (id(current_input_selection) == 2) id(last_input_encoder_value) = 50;
-                            else id(last_input_encoder_value) = 83;
-                        - script.execute: update_input_ui
-                      else:
-                        - if:
-                            condition:
-                              lambda: "return id(page_menu_selection) == 3;"
-                            then:
-                              - lvgl.page.show:
-                                  id: tv_page
-                              - script.execute: load_receiver_volume_into_tv_display
-                            else:
-                              - if:
-                                  condition:
-                                    lambda: "return id(page_menu_selection) == 5;"
-                                  then:
-                                    - lvgl.page.show:
-                                        id: analog_clock_page
-                                    - lambda: "id(syncing_local) = true;"
-                                    - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                                        id: knob_encoder
-                                        acceleration_mode: LOW
-                                    - sensor.viewesmart_rotary_encoder.set_value:
-                                        id: knob_encoder
-                                        value: 50
-                                    - script.execute: update_clock_pages
-                                  else:
-                                    - lvgl.page.show:
-                                        id: digital_clock_page
-                                    - lambda: "id(syncing_local) = true;"
-                                    - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                                        id: knob_encoder
-                                        acceleration_mode: LOW
-                                    - sensor.viewesmart_rotary_encoder.set_value:
-                                        id: knob_encoder
-                                        value: 50
-                                    - script.execute: update_clock_pages
-      - script.execute: sync_active_page
+      - script.execute:
+          id: show_page_from_ha
+          page: !lambda |-
+            static const char *const pages[] = {
+              "Digital Clock", "Lights", "Ventilation", "Analog Clock", "TV", "Source", "Audio"
+            };
+            return pages[id(page_menu_selection)];
 
   - id: handle_page_menu_long_press
     mode: restart
@@ -2181,8 +1948,6 @@ sensor:
 
     on_value:
       then:
-        - script.execute: wake_display_if_needed
-        - script.execute: mark_display_activity
         - if:
             condition:
               lambda: |-
@@ -2227,6 +1992,8 @@ sensor:
                   }
                   return;
             else:
+              - script.execute: wake_display_if_needed
+              - script.execute: mark_display_activity
               - if:
                   condition:
                     lambda: |-
@@ -2547,6 +2314,32 @@ number:
     unit_of_measurement: "s"
     set_action:
       - script.execute: mark_display_activity
+      - script.execute:
+          id: clamp_clock_timeout
+          dim_seconds: !lambda "return x;"
+          sleep_minutes: !lambda "return id(display_sleep_timeout).state;"
+      - script.execute: persist_display_timeouts
+
+  - platform: template
+    id: display_clock_timeout
+    name: "Dial Display Clock Timeout"
+    icon: mdi:clock-outline
+    entity_category: config
+    optimistic: false
+    restore_value: false
+    initial_value: 60
+    min_value: 2
+    max_value: 3599
+    step: 1
+    mode: slider
+    unit_of_measurement: "s"
+    set_action:
+      - lambda: "id(clock_timeout_seconds) = (int) x;"
+      - script.execute:
+          id: clamp_clock_timeout
+          dim_seconds: !lambda "return id(display_dim_timeout).state;"
+          sleep_minutes: !lambda "return id(display_sleep_timeout).state;"
+      - script.execute: mark_display_activity
       - script.execute: persist_display_timeouts
 
   - platform: template
@@ -2564,6 +2357,10 @@ number:
     unit_of_measurement: "min"
     set_action:
       - script.execute: mark_display_activity
+      - script.execute:
+          id: clamp_clock_timeout
+          dim_seconds: !lambda "return id(display_dim_timeout).state;"
+          sleep_minutes: !lambda "return x;"
       - script.execute: persist_display_timeouts
 
 select:
@@ -2571,14 +2368,14 @@ select:
     id: active_page_select
     name: "Dial Page"
     options:
-      - "Audio"
+      - "Digital Clock"
       - "Lights"
-      - "Source"
-      - "TV"
       - "Ventilation"
       - "Analog Clock"
-      - "Digital Clock"
-    initial_option: "Audio"
+      - "TV"
+      - "Source"
+      - "Audio"
+    initial_option: "Digital Clock"
     optimistic: false
     set_action:
       - script.execute:
@@ -2630,22 +2427,41 @@ binary_sensor:
 
     on_press:
       then:
+        - script.stop: clear_clock_return_click
         - script.execute: wake_display_if_needed
         - script.execute: mark_display_activity
         - if:
             condition:
-              lambda: |-
-                return id(input_page)->is_showing() && id(input_preview_active) &&
-                       !id(input_preview_committed);
+              lambda: "return id(automatic_clock_active) && id(digital_clock_page)->is_showing();"
             then:
-              - lambda: "id(input_preview_committed) = true;"
-              - script.execute: send_selected_source
-              - script.execute: update_input_ui
-        - script.execute: handle_page_menu_long_press
+              - lambda: "id(suppress_clock_return_click) = true;"
+              - script.execute:
+                  id: show_page_from_ha
+                  page: !lambda "return id(page_before_automatic_clock);"
+            else:
+              - if:
+                  condition:
+                    lambda: "return !id(suppress_clock_return_click);"
+                  then:
+                    - if:
+                        condition:
+                          lambda: |-
+                            return id(input_page)->is_showing() && id(input_preview_active) &&
+                                   !id(input_preview_committed);
+                        then:
+                          - lambda: "id(input_preview_committed) = true;"
+                          - script.execute: send_selected_source
+                          - script.execute: update_input_ui
+                    - script.execute: handle_page_menu_long_press
 
     on_release:
       then:
         - script.stop: handle_page_menu_long_press
+        - if:
+            condition:
+              lambda: "return id(suppress_clock_return_click);"
+            then:
+              - script.execute: clear_clock_return_click
 
     on_multi_click:
       - timing:
@@ -2656,7 +2472,13 @@ binary_sensor:
         then:
           - script.execute: wake_display_if_needed
           - script.execute: mark_display_activity
-          - script.execute: handle_knob_double_click
+          - if:
+              condition:
+                lambda: "return id(suppress_clock_return_click);"
+              then:
+                - lambda: "id(suppress_clock_return_click) = false;"
+              else:
+                - script.execute: handle_knob_double_click
       - timing:
           - ON for at most 700ms
           - OFF for at least 350ms
@@ -2665,11 +2487,17 @@ binary_sensor:
           - script.execute: mark_display_activity
           - if:
               condition:
-                lambda: "return id(page_menu_active);"
+                lambda: "return id(suppress_clock_return_click);"
               then:
-                - script.execute: show_page_menu_selection
+                - lambda: "id(suppress_clock_return_click) = false;"
               else:
-                - script.execute: handle_knob_single_click
+                - if:
+                    condition:
+                      lambda: "return id(page_menu_active);"
+                    then:
+                      - script.execute: show_page_menu_selection
+                    else:
+                      - script.execute: handle_knob_single_click
 
 touchscreen:
   platform: viewesmart_touchscreen
@@ -2821,6 +2649,25 @@ interval:
                 const int brightness = (id(display_dim_brightness_percent) * 255 + 50) / 100;
                 id(round_display).set_brightness(brightness);
             - script.execute: sync_display_mode_sensor
+      - if:
+          condition:
+            lambda: |-
+              const uint32_t idle_ms = millis() - id(last_user_interaction_ms);
+              const uint32_t clock_timeout_ms = static_cast<uint32_t>(id(clock_timeout_seconds)) * 1000U;
+              const uint32_t sleep_timeout_ms = static_cast<uint32_t>(id(display_sleep_timeout).state * 60000.0f);
+              return id(display_enabled) && !id(digital_clock_page)->is_showing() &&
+                     idle_ms >= clock_timeout_ms && idle_ms < sleep_timeout_ms;
+          then:
+            - script.stop: finish_page_menu_drag
+            - lambda: |-
+                id(page_before_automatic_clock) = id(active_page_sensor).state;
+                id(automatic_clock_active) = id(page_before_automatic_clock) != "Digital Clock";
+                id(page_menu_active) = false;
+                id(page_menu_drag_active) = false;
+                id(page_menu_drag_offset) = 0;
+            - lvgl.page.show: digital_clock_page
+            - script.execute: update_clock_pages
+            - script.execute: sync_active_page
       - if:
           condition:
             lambda: |-
