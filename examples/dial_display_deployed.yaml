@@ -19,6 +19,12 @@ image:
     file: prevpausenext.png
     type: RGB565
     transparency: chroma_key
+  - platform: file
+    id: ventilation_fan_icon
+    file: mdi:fan
+    resize: 128x128
+    type: RGB565
+    transparency: alpha_channel
         
 font:
   - file: "gfonts://Montserrat"
@@ -198,6 +204,16 @@ globals:
     type: int
     restore_value: no
     initial_value: "1"
+
+  - id: current_ventilation_selection
+    type: int
+    restore_value: no
+    initial_value: "0"
+
+  - id: ventilation_command_pending
+    type: bool
+    restore_value: no
+    initial_value: "false"
 
   - id: receiver_sources
     type: std::vector<std::string>
@@ -512,6 +528,16 @@ script:
       - if:
           condition:
             and:
+              - lvgl.page.is_showing: ventilation_page
+              - lambda: 'return id(active_page_sensor).state != "Ventilation";'
+          then:
+            - text_sensor.template.publish:
+                id: active_page_sensor
+                state: "Ventilation"
+            - lambda: 'id(active_page_select).publish_state("Ventilation");'
+      - if:
+          condition:
+            and:
               - lvgl.page.is_showing: analog_clock_page
               - lambda: 'return id(active_page_sensor).state != "Analog Clock";'
           then:
@@ -590,6 +616,19 @@ script:
             - script.execute: load_receiver_volume_into_tv_display
       - if:
           condition:
+            lambda: 'return page == "Ventilation";'
+          then:
+            - lvgl.page.show: ventilation_page
+            - lambda: 'id(syncing_local) = true;'
+            - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
+                id: knob_encoder
+                acceleration_mode: LOW
+            - sensor.viewesmart_rotary_encoder.set_value:
+                id: knob_encoder
+                value: 50
+            - script.execute: update_ventilation_ui
+      - if:
+          condition:
             lambda: 'return page == "Analog Clock";'
           then:
             - lvgl.page.show: analog_clock_page
@@ -615,6 +654,71 @@ script:
                 value: 50
             - script.execute: update_clock_pages
       - script.execute: sync_active_page
+
+  - id: update_ventilation_ui
+    mode: restart
+    then:
+      - lvgl.arc.update:
+          id: ventilation_arc_1
+          value: !lambda |-
+            if (isnan(id(ventilation_flow).state)) return 0;
+            return (int) lroundf(std::max(0.0f, std::min(100.0f, id(ventilation_flow).state * 3.0f)));
+      - lvgl.arc.update:
+          id: ventilation_arc_2
+          value: !lambda |-
+            if (isnan(id(ventilation_flow).state)) return 0;
+            return (int) lroundf(std::max(0.0f, std::min(100.0f, id(ventilation_flow).state * 3.0f - 100.0f)));
+      - lvgl.arc.update:
+          id: ventilation_arc_3
+          value: !lambda |-
+            if (isnan(id(ventilation_flow).state)) return 0;
+            return (int) lroundf(std::max(0.0f, std::min(100.0f, id(ventilation_flow).state * 3.0f - 200.0f)));
+      - lvgl.label.update:
+          id: ventilation_value
+          text: !lambda |-
+            if (isnan(id(ventilation_flow).state)) return std::string("-- %");
+            char text[12];
+            snprintf(text, sizeof(text), "%.0f %%", id(ventilation_flow).state);
+            return std::string(text);
+  - id: send_ventilation_selection
+    mode: restart
+    then:
+      - delay: 300ms
+      - if:
+          condition:
+            lambda: |-
+              return id(current_ventilation_selection) >= 1 &&
+                     id(current_ventilation_selection) <= 3 &&
+                     id(ventilation_state).state != "unavailable" &&
+                     id(ventilation_state).state != "unknown";
+          then:
+            - homeassistant.action:
+                action: select.select_option
+                data:
+                  entity_id: select.home_ducobox_ventilation_state
+                  option: !lambda 'return std::string("CNT") + std::to_string(id(current_ventilation_selection));'
+            - delay: 2s
+          else:
+            - logger.log:
+                level: WARN
+                format: "Cannot select ventilation mode: Home Assistant state is unavailable"
+      - lambda: "id(ventilation_command_pending) = false;"
+      - script.execute: sync_ventilation_state
+
+  - id: sync_ventilation_state
+    mode: restart
+    then:
+      - lambda: |-
+          if (id(ventilation_command_pending)) return;
+          const std::string &state = id(ventilation_state).state;
+          if (state == "CNT1") id(current_ventilation_selection) = 1;
+          else if (state == "CNT2") id(current_ventilation_selection) = 2;
+          else if (state == "CNT3") id(current_ventilation_selection) = 3;
+          else {
+            id(current_ventilation_selection) = 0;
+            ESP_LOGW("ventilation", "Unrecognized ventilation state: %s", state.c_str());
+          }
+      - script.execute: update_ventilation_ui
 
   - id: wake_display_if_needed
     mode: restart
@@ -1360,6 +1464,19 @@ script:
     then:
       - if:
           condition:
+            lvgl.page.is_showing: ventilation_page
+          then:
+            - script.execute:
+                id: show_page_from_ha
+                page: "Analog Clock"
+          else:
+            - script.execute: cycle_mode_existing
+
+  - id: cycle_mode_existing
+    mode: restart
+    then:
+      - if:
+          condition:
             lvgl.page.is_showing: volume_page
           then:
             - lvgl.page.show:
@@ -1385,16 +1502,9 @@ script:
                       condition:
                         lvgl.page.is_showing: tv_page
                       then:
-                        - lvgl.page.show:
-                            id: analog_clock_page
-                        - lambda: "id(syncing_local) = true;"
-                        - sensor.viewesmart_rotary_encoder.set_acceleration_mode:
-                            id: knob_encoder
-                            acceleration_mode: LOW
-                        - sensor.viewesmart_rotary_encoder.set_value:
-                            id: knob_encoder
-                            value: 50
-                        - script.execute: update_clock_pages
+                        - script.execute:
+                            id: show_page_from_ha
+                            page: "Ventilation"
                       else:
                         - if:
                             condition:
@@ -1446,6 +1556,19 @@ script:
       - script.execute: sync_active_page
 
   - id: cycle_mode_reverse
+    mode: restart
+    then:
+      - if:
+          condition:
+            lvgl.page.is_showing: ventilation_page
+          then:
+            - script.execute:
+                id: show_page_from_ha
+                page: "TV"
+          else:
+            - script.execute: cycle_mode_reverse_existing
+
+  - id: cycle_mode_reverse_existing
     mode: restart
     then:
       - if:
@@ -1504,9 +1627,9 @@ script:
                             condition:
                               lvgl.page.is_showing: analog_clock_page
                             then:
-                              - lvgl.page.show:
-                                  id: tv_page
-                              - script.execute: load_receiver_volume_into_tv_display
+                              - script.execute:
+                                  id: show_page_from_ha
+                                  page: "Ventilation"
                             else:
                               - if:
                                   condition:
@@ -1562,15 +1685,15 @@ script:
     then:
       - lambda: |-
           lv_obj_t *labels[] = {
-            id(page_menu_item_minus_3),
             id(page_menu_item_minus_2),
             id(page_menu_item_minus_1),
             id(page_menu_item_selected),
             id(page_menu_item_plus_1),
+            id(page_menu_item_plus_2),
           };
-          const int positions[] = {-216, -144, -72, 0, 72, 144, 216};
+          const int positions[] = {-144, -72, 0, 72, 144};
 
-          for (int i = 0; i < 7; i++) {
+          for (int i = 0; i < 5; i++) {
             const int y = positions[i] + id(page_menu_drag_offset);
             const int distance = std::abs(y);
             const lv_font_t *font;
@@ -1581,7 +1704,7 @@ script:
             } else if (distance < 163) {
               font = &lv_font_montserrat_28;
             } else {
-              font = &lv_font_montserrat_24;
+              font = &lv_font_montserrat_28;
             }
 
             int shade;
@@ -1605,19 +1728,19 @@ script:
     then:
       - lambda: |-
           static const char *const names[] = {
-            "AUDIO", "LIGHTS", "SOURCE", "TV", "ANALOG CLOCK", "DIGITAL CLOCK"
+            "AUDIO", "LIGHTS", "SOURCE", "TV", "VENTILATION", "ANALOG CLOCK", "DIGITAL CLOCK"
           };
           lv_obj_t *labels[] = {
-            id(page_menu_item_minus_3),
             id(page_menu_item_minus_2),
             id(page_menu_item_minus_1),
             id(page_menu_item_selected),
             id(page_menu_item_plus_1),
+            id(page_menu_item_plus_2),
           };
-          const int relative_indices[] = {-3, -2, -1, 0, 1, 2, 3};
-          for (int i = 0; i < 7; i++) {
+          const int relative_indices[] = {-2, -1, 0, 1, 2};
+          for (int i = 0; i < 5; i++) {
             const int index =
-                (id(page_menu_selection) + relative_indices[i] + 8) % 8;
+                (id(page_menu_selection) + relative_indices[i] + 7) % 7;
             lv_label_set_text(labels[i], names[index]);
           }
       - script.execute: update_page_menu_drag_styles
@@ -1645,15 +1768,15 @@ script:
           lv_anim_set_exec_cb(&animation, [](void *object, int32_t value) {
             id(page_menu_drag_offset) = value;
             lv_obj_t *labels[] = {
-              id(page_menu_item_minus_3),
               id(page_menu_item_minus_2),
               id(page_menu_item_minus_1),
               id(page_menu_item_selected),
               id(page_menu_item_plus_1),
+              id(page_menu_item_plus_2),
             };
-            const int positions[] = {-216, -144, -72, 0, 72, 144, 216};
+            const int positions[] = {-144, -72, 0, 72, 144};
 
-            for (int i = 0; i < 7; i++) {
+            for (int i = 0; i < 5; i++) {
               const int y = positions[i] + value;
               const int distance = std::abs(y);
               const lv_font_t *font;
@@ -1664,7 +1787,7 @@ script:
               } else if (distance < 163) {
                 font = &lv_font_montserrat_28;
               } else {
-                font = &lv_font_montserrat_24;
+                font = &lv_font_montserrat_28;
               }
 
               int shade;
@@ -1688,7 +1811,7 @@ script:
       - delay: 140ms
       - lambda: |-
           id(page_menu_selection) =
-              (id(page_menu_selection) + id(page_menu_drag_snap_steps) + 80) % 8;
+              (id(page_menu_selection) + id(page_menu_drag_snap_steps) + 7) % 7;
           id(page_menu_drag_offset) = 0;
           id(page_menu_drag_snap_steps) = 0;
       - script.execute: update_page_menu_ui
@@ -1710,22 +1833,27 @@ script:
           condition:
             lvgl.page.is_showing: input_page
           then:
-            - lambda: "id(page_menu_selection) = 4;"
+            - lambda: "id(page_menu_selection) = 2;"
       - if:
           condition:
             lvgl.page.is_showing: tv_page
           then:
-            - lambda: "id(page_menu_selection) = 5;"
+            - lambda: "id(page_menu_selection) = 3;"
+      - if:
+          condition:
+            lvgl.page.is_showing: ventilation_page
+          then:
+            - lambda: "id(page_menu_selection) = 4;"
       - if:
           condition:
             lvgl.page.is_showing: analog_clock_page
           then:
-            - lambda: "id(page_menu_selection) = 6;"
+            - lambda: "id(page_menu_selection) = 5;"
       - if:
           condition:
             lvgl.page.is_showing: digital_clock_page
           then:
-            - lambda: "id(page_menu_selection) = 7;"
+            - lambda: "id(page_menu_selection) = 6;"
       - lambda: |-
           id(page_menu_origin) = id(page_menu_selection);
           id(page_menu_active) = true;
@@ -1748,6 +1876,23 @@ script:
           value: 50
 
   - id: show_page_menu_selection
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: "return id(page_menu_selection) == 4;"
+          then:
+            - lambda: |-
+                id(page_menu_active) = false;
+                id(page_menu_drag_active) = false;
+                id(page_menu_drag_offset) = 0;
+            - script.execute:
+                id: show_page_from_ha
+                page: "Ventilation"
+          else:
+            - script.execute: show_existing_page_menu_selection
+
+  - id: show_existing_page_menu_selection
     mode: restart
     then:
       - lambda: |-
@@ -1786,7 +1931,7 @@ script:
                 else:
                   - if:
                       condition:
-                        lambda: "return id(page_menu_selection) == 4;"
+                        lambda: "return id(page_menu_selection) == 2;"
                       then:
                         - lvgl.page.show:
                             id: input_page
@@ -1808,7 +1953,7 @@ script:
                       else:
                         - if:
                             condition:
-                              lambda: "return id(page_menu_selection) == 5;"
+                              lambda: "return id(page_menu_selection) == 3;"
                             then:
                               - lvgl.page.show:
                                   id: tv_page
@@ -1816,7 +1961,7 @@ script:
                             else:
                               - if:
                                   condition:
-                                    lambda: "return id(page_menu_selection) == 6;"
+                                    lambda: "return id(page_menu_selection) == 5;"
                                   then:
                                     - lvgl.page.show:
                                         id: analog_clock_page
@@ -1981,6 +2126,15 @@ display:
     color_order: rgb
 
 sensor:
+  - platform: homeassistant
+    id: ventilation_flow
+    entity_id: fan.ducobox_2
+    attribute: percentage
+    internal: true
+    on_value:
+      then:
+        - script.execute: update_ventilation_ui
+
   - platform: homeassistant
     id: receiver_volume_level
     entity_id: media_player.huiskamer
@@ -2147,6 +2301,31 @@ sensor:
                                 - script.execute: send_active_volume_debounced
               - if:
                   condition:
+                    lvgl.page.is_showing: ventilation_page
+                  then:
+                    - if:
+                        condition:
+                          lambda: 'return id(current_ventilation_selection) >= 1 && id(current_ventilation_selection) <= 3 && (int) x != 50;'
+                        then:
+                          - lambda: |-
+                              id(current_ventilation_selection) = std::max(1, std::min(3, id(current_ventilation_selection) + (int) x - 50));
+                              id(ventilation_command_pending) = true;
+                          - script.execute: update_ventilation_ui
+                          - script.execute: send_ventilation_selection
+                        else:
+                          - if:
+                              condition:
+                                lambda: 'return id(current_ventilation_selection) == 0 && (int) x != 50;'
+                              then:
+                                - logger.log:
+                                    level: WARN
+                                    format: "Cannot select ventilation mode: no recognized Home Assistant state"
+                    - lambda: "id(syncing_local) = true;"
+                    - sensor.viewesmart_rotary_encoder.set_value:
+                        id: knob_encoder
+                        value: 50
+              - if:
+                  condition:
                     lvgl.page.is_showing: input_page
                   then:
                     - if:
@@ -2235,7 +2414,7 @@ sensor:
                         else:
                           - if:
                               condition:
-                                lvgl.page.is_showing: input_page
+                                lambda: 'return id(input_page)->is_showing() || id(ventilation_page)->is_showing();'
                               then:
                                 - lambda: |-
                                     return;
@@ -2274,9 +2453,9 @@ sensor:
                                                               return;
                                                             }
                                                             if (delta > 0) {
-                                                              id(page_menu_selection) = (id(page_menu_selection) + 7) % 8;
+                                                              id(page_menu_selection) = (id(page_menu_selection) + 6) % 7;
                                                             } else if (delta < 0) {
-                                                              id(page_menu_selection) = (id(page_menu_selection) + 1) % 8;
+                                                              id(page_menu_selection) = (id(page_menu_selection) + 1) % 7;
                                                             } else {
                                                               return;
                                                             }
@@ -2396,6 +2575,7 @@ select:
       - "Lights"
       - "Source"
       - "TV"
+      - "Ventilation"
       - "Analog Clock"
       - "Digital Clock"
     initial_option: "Audio"
@@ -2651,6 +2831,14 @@ interval:
             - switch.turn_off: display_power_switch
 
 text_sensor:
+  - platform: homeassistant
+    id: ventilation_state
+    entity_id: select.home_ducobox_ventilation_state
+    internal: true
+    on_value:
+      then:
+        - script.execute: sync_ventilation_state
+
   - platform: template
     id: display_mode_sensor
     name: "Dial Display Mode"
@@ -3057,6 +3245,100 @@ lvgl:
             long_mode: WRAP
             text: "NO SOURCES"
             text_font: montserrat_32
+            text_color: 0xFFFFFF
+
+    - id: ventilation_page
+      widgets:
+        - obj:
+            x: 0
+            y: 0
+            width: 100%
+            height: 100%
+            bg_color: 0x000000
+            bg_opa: COVER
+            radius: 0
+            pad_all: 0
+            border_width: 0
+        - arc:
+            id: ventilation_arc_1
+            align: CENTER
+            width: 465
+            height: 465
+            min_value: 0
+            max_value: 100
+            value: 0
+            adjustable: false
+            arc_width: 18
+            arc_rounded: true
+            arc_color: 0x2A2A2A
+            start_angle: 120
+            end_angle: 216
+            indicator:
+              arc_color: 0x00FF00
+              arc_width: 18
+              arc_rounded: true
+            knob:
+              bg_opa: TRANSP
+              border_width: 0
+              pad_all: 0
+              shadow_width: 0
+        - arc:
+            id: ventilation_arc_2
+            align: CENTER
+            width: 465
+            height: 465
+            min_value: 0
+            max_value: 100
+            value: 0
+            adjustable: false
+            arc_width: 18
+            arc_rounded: true
+            arc_color: 0x2A2A2A
+            start_angle: 222
+            end_angle: 318
+            indicator:
+              arc_color: 0x00FF00
+              arc_width: 18
+              arc_rounded: true
+            knob:
+              bg_opa: TRANSP
+              border_width: 0
+              pad_all: 0
+              shadow_width: 0
+        - arc:
+            id: ventilation_arc_3
+            align: CENTER
+            width: 465
+            height: 465
+            min_value: 0
+            max_value: 100
+            value: 0
+            adjustable: false
+            arc_width: 18
+            arc_rounded: true
+            arc_color: 0x2A2A2A
+            start_angle: 324
+            end_angle: 60
+            indicator:
+              arc_color: 0x00FF00
+              arc_width: 18
+              arc_rounded: true
+            knob:
+              bg_opa: TRANSP
+              border_width: 0
+              pad_all: 0
+              shadow_width: 0
+        - image:
+            src: ventilation_fan_icon
+            align: CENTER
+            image_recolor: 0xFFFFFF
+            image_recolor_opa: COVER
+        - label:
+            id: ventilation_value
+            align: CENTER
+            y: 200
+            text: "-- %"
+            text_font: montserrat_48
             text_color: 0xFFFFFF
 
     - id: tv_page
@@ -3775,17 +4057,6 @@ lvgl:
             border_width: 0
             widgets:
               - label:
-                  id: page_menu_item_minus_3
-                  hidden: true
-                  align: CENTER
-                  y: -216
-                  width: 400
-                  text: "TV"
-                  text_align: CENTER
-                  text_font: montserrat_24
-                  text_color: 0x242424
-
-              - label:
                   id: page_menu_item_minus_2
                   align: CENTER
                   y: -144
@@ -3824,4 +4095,14 @@ lvgl:
                   text_align: CENTER
                   text_font: montserrat_32
                   text_color: 0x777777
+
+              - label:
+                  id: page_menu_item_plus_2
+                  align: CENTER
+                  y: 144
+                  width: 400
+                  text: "SOURCE"
+                  text_align: CENTER
+                  text_font: montserrat_28
+                  text_color: 0x454545
 
