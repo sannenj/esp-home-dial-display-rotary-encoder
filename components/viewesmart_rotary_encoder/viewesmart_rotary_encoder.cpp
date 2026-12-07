@@ -59,8 +59,14 @@ void VieweSmartRotaryEncoderSensor::setup() {
   if (error == ESP_OK)
     error = configure_pcnt_channel(this->pcnt_unit_, &channel_b, this->pin_b_->get_pin(), this->pin_a_->get_pin(),
                                    PCNT_CHANNEL_EDGE_ACTION_DECREASE, PCNT_CHANNEL_EDGE_ACTION_INCREASE);
+  if (error == ESP_OK) {
+    // The PCNT driver enables pull-ups when creating channels.
+    this->pin_a_->pin_mode(this->pin_a_->get_flags());
+    this->pin_b_->pin_mode(this->pin_b_->get_flags());
+  }
   pcnt_glitch_filter_config_t filter_config{};
-  filter_config.max_glitch_ns = PCNT_LL_MAX_GLITCH_WIDTH * 1000U / (esp_clk_apb_freq() / 1000000U);
+  const uint32_t apb_mhz = esp_clk_apb_freq() / 1000000U;
+  filter_config.max_glitch_ns = (PCNT_LL_MAX_GLITCH_WIDTH * 1000U + apb_mhz - 1) / apb_mhz;
   if (error == ESP_OK)
     error = pcnt_unit_set_glitch_filter(this->pcnt_unit_, &filter_config);
   if (error == ESP_OK)
